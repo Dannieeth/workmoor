@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests use Node's glob matcher and module resolution to inspect electron-builder.
 import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
+import Plist from "plist";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -30,6 +31,7 @@ import {
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
   StagePackageMutationOutsideStageError,
+  stageMacEntitlements,
   stageWslRuntimeArchive,
   validateLinuxPackagedPayload,
   validateMacPackagedPayload,
@@ -826,37 +828,63 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it("renders macOS signing entitlements only for a configured provisioning profile", () => {
-    assert.isUndefined(
-      resolveMacPasskeySigningConfiguration({ T6CODE_APPLE_TEAM_ID: "abc1234567" }),
-    );
-    const configuration = resolveMacPasskeySigningConfiguration({
-      T6CODE_APPLE_TEAM_ID: "abc1234567",
-      T6CODE_MACOS_PROVISIONING_PROFILE: "/tmp/t6code.provisionprofile",
-    });
-    assert.deepStrictEqual(configuration, {
-      appId: "com.workmoor.desktop",
-      teamId: "ABC1234567",
-      provisioningProfilePath: "/tmp/t6code.provisionprofile",
-    });
-    assert.isDefined(configuration);
-    const entitlements = renderMacPasskeyEntitlements(configuration, {
-      touchIdKeychainAccessGroup: undefined,
-      browserPasskeys: false,
-    });
-
-    assert.include(entitlements, "<string>ABC1234567.com.workmoor.desktop</string>");
-    assert.include(entitlements, "<key>com.apple.security.cs.allow-jit</key>");
-    assert.match(
-      entitlements,
-      /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\/>/u,
-    );
-    assert.match(entitlements, /<key>com\.apple\.security\.device\.camera<\/key>\s*<true\/>/u);
-    assert.match(entitlements, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\/>/u);
-    assert.notInclude(entitlements, "com.apple.developer.associated-domains");
-    assert.notInclude(entitlements, "keychain-access-groups");
-    assert.notInclude(entitlements, "com.apple.developer.web-browser.public-key-credential");
-  });
+  it.effect(
+    "keeps hardened runtime permissions on helpers and profile entitlements on the main app",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stage = yield* fs.makeTempDirectoryScoped();
+        const base = {
+          "com.apple.security.cs.allow-jit": true,
+          "com.apple.security.cs.allow-unsigned-executable-memory": true,
+          "com.apple.security.cs.disable-library-validation": true,
+          "com.apple.security.automation.apple-events": true,
+          "com.apple.security.device.camera": true,
+          "com.apple.security.device.audio-input": true,
+        };
+        const signing = yield* stageMacEntitlements(stage);
+        const build = yield* createBuildConfig("mac", "dir", "0.1.21", true, signing);
+        assert.containsSubset(build.mac, signing);
+        assert.notProperty(build.mac, "provisioningProfile");
+        for (const file of [signing.entitlements, signing.entitlementsInherit]) {
+          assert.deepStrictEqual(Plist.parse(yield* fs.readFileString(file)), base);
+        }
+        assert.isUndefined(
+          resolveMacPasskeySigningConfiguration({ T6CODE_APPLE_TEAM_ID: "abc1234567" }),
+        );
+        const configuration = resolveMacPasskeySigningConfiguration({
+          T6CODE_APPLE_TEAM_ID: "abc1234567",
+          T6CODE_MACOS_PROVISIONING_PROFILE: "/tmp/t6code.provisionprofile",
+        });
+        assert.deepStrictEqual(configuration, {
+          appId: "com.workmoor.desktop",
+          teamId: "ABC1234567",
+          provisioningProfilePath: "/tmp/t6code.provisionprofile",
+        });
+        assert.isDefined(configuration);
+        const withProfile = yield* stageMacEntitlements(stage, {
+          configuration,
+          webAuthn: {
+            touchIdKeychainAccessGroup: undefined,
+            browserPasskeys: false,
+          },
+        });
+        const profiled = yield* createBuildConfig("mac", "dir", "0.1.21", true, withProfile);
+        assert.containsSubset(profiled.mac, {
+          ...withProfile,
+          provisioningProfile: configuration.provisioningProfilePath,
+        });
+        assert.deepStrictEqual(
+          Plist.parse(yield* fs.readFileString(withProfile.entitlementsInherit)),
+          base,
+        );
+        assert.deepStrictEqual(Plist.parse(yield* fs.readFileString(withProfile.entitlements)), {
+          ...base,
+          "com.apple.application-identifier": "ABC1234567.com.workmoor.desktop",
+          "com.apple.developer.team-identifier": "ABC1234567",
+        });
+      }),
+  );
 
   it("grants in-app browser passkey entitlements only when the provisioning profile does", () => {
     const configuration = { appId: "com.workmoor.desktop", teamId: "ABC1234567" };

@@ -1128,7 +1128,6 @@ export class InvalidAppleTeamIdError extends Schema.TaggedError<InvalidAppleTeam
   }
 }
 
-/** Undefined without a provisioning profile: the build is then signed with electron-builder's default entitlements. */
 export function resolveMacPasskeySigningConfiguration(
   env: Readonly<Record<string, string | undefined>>,
 ): MacPasskeySigningConfiguration | undefined {
@@ -1214,14 +1213,18 @@ export function renderMacPasskeyEntitlements(
     <true/>`
     : "";
 
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-  <dict>
+  return renderMacEntitlements(`
     <key>com.apple.application-identifier</key>
     <string>${escapeXml(`${configuration.teamId}.${configuration.appId}`)}</string>
     <key>com.apple.developer.team-identifier</key>
-    <string>${escapeXml(configuration.teamId)}</string>${keychainAccessGroups}${browserPasskeys}
+    <string>${escapeXml(configuration.teamId)}</string>${keychainAccessGroups}${browserPasskeys}`);
+}
+
+function renderMacEntitlements(profileEntries = "") {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>${profileEntries}
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
@@ -1242,6 +1245,28 @@ export function renderMacPasskeyEntitlements(
 </plist>
 `;
 }
+
+export const stageMacEntitlements = Effect.fn("stageMacEntitlements")(function* (
+  stageAppDir: string,
+  profile?: { configuration: MacPasskeySigningConfiguration; webAuthn: MacWebAuthnEntitlements },
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const entitlementsInherit = path.join(stageAppDir, "entitlements.mac.inherit.plist");
+  yield* fs.writeFileString(entitlementsInherit, renderMacEntitlements());
+  if (!profile) return { entitlements: entitlementsInherit, entitlementsInherit };
+
+  const entitlements = path.join(stageAppDir, "entitlements.mac.plist");
+  yield* fs.writeFileString(
+    entitlements,
+    renderMacPasskeyEntitlements(profile.configuration, profile.webAuthn),
+  );
+  return {
+    entitlements,
+    entitlementsInherit,
+    provisioningProfile: profile.configuration.provisioningProfilePath,
+  };
+});
 
 export function resolveFffNativeDependencies(
   platform: typeof BuildPlatform.Type,
@@ -2596,10 +2621,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   target: string,
   version: string,
   signed: boolean,
-  macPasskeySigning:
+  macSigning:
     | {
-        readonly entitlementsPath: string;
-        readonly provisioningProfilePath: string;
+        readonly entitlements: string;
+        readonly entitlementsInherit: string;
+        readonly provisioningProfile?: string;
       }
     | undefined,
   wslRuntimeBundled = false,
@@ -2708,12 +2734,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         },
       ],
       ...(signed ? { sign: path.join(repoRoot, "scripts/sign-macos.ts") } : {}),
-      ...(macPasskeySigning
-        ? {
-            entitlements: macPasskeySigning.entitlementsPath,
-            provisioningProfile: macPasskeySigning.provisioningProfilePath,
-          }
-        : {}),
+      ...macSigning,
     };
   }
 
@@ -3823,11 +3844,8 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         ),
       }
     : undefined;
-  const macEntitlementsPath = macPasskeySigning
-    ? path.join(stageAppDir, "entitlements.mac.plist")
-    : undefined;
   let macWebAuthn: MacWebAuthnEntitlements | undefined;
-  if (macPasskeySigning && macEntitlementsPath) {
+  if (macPasskeySigning) {
     if (!(yield* fs.exists(macPasskeySigning.provisioningProfilePath))) {
       return yield* new MacProvisioningProfileNotFoundError({
         provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
@@ -3840,11 +3858,16 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     yield* Effect.log(
       `[desktop-artifact] In-app browser passkeys: Touch ID ${macWebAuthn.touchIdKeychainAccessGroup ? "enabled" : "disabled"}, browser passkeys ${macWebAuthn.browserPasskeys ? "enabled" : "disabled"}.`,
     );
-    yield* fs.writeFileString(
-      macEntitlementsPath,
-      renderMacPasskeyEntitlements(macPasskeySigning, macWebAuthn),
-    );
   }
+  const macSigning =
+    options.platform === "mac"
+      ? yield* stageMacEntitlements(
+          stageAppDir,
+          macPasskeySigning && macWebAuthn
+            ? { configuration: macPasskeySigning, webAuthn: macWebAuthn }
+            : undefined,
+        )
+      : undefined;
 
   const stageDependencies =
     options.platform === "win"
@@ -3883,12 +3906,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       options.target,
       appVersion,
       options.signed,
-      macPasskeySigning && macEntitlementsPath
-        ? {
-            entitlementsPath: macEntitlementsPath,
-            provisioningProfilePath: macPasskeySigning.provisioningProfilePath,
-          }
-        : undefined,
+      macSigning,
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
       options.platform === "mac" ? yield* macOfficeUnpackPatterns(repoRoot, stageAppDir) : [],
