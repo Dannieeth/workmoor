@@ -5,6 +5,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import Plist from "plist";
+import { patchMachOUuids } from "./lib/macos-macho-uuid.ts";
+
 interface AfterPackContext {
   readonly appOutDir: string;
   readonly packager: { readonly appInfo: { readonly productFilename: string } };
@@ -64,12 +67,68 @@ const pinUnpackedAssetTimes = Effect.fn("pinUnpackedAssetTimes")(function* (
   }
 });
 
+class MachOUuidError extends Schema.TaggedError<MachOUuidError>()("MachOUuidError", {
+  path: Schema.String,
+  cause: Schema.Defect(),
+}) {
+  override get message() {
+    return `Cannot assign Mach-O UUID in ${this.path}: ${String(this.cause)}`;
+  }
+}
+
+const decodeBundle = Schema.decodeUnknownSync(
+  Schema.Struct({
+    CFBundleIdentifier: Schema.NonEmptyString,
+    CFBundleExecutable: Schema.NonEmptyString,
+  }),
+);
+
+const assignExecutableUuids = Effect.fn("assignExecutableUuids")(function* (
+  context: AfterPackContext,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const app = path.join(
+    yield* fs.realPath(context.appOutDir),
+    `${context.packager.appInfo.productFilename}.app`,
+  );
+  const frameworks = path.join(app, "Contents/Frameworks");
+  const helpers = (yield* fs.readDirectory(frameworks))
+    .filter((name) => name.includes("Helper") && name.endsWith(".app"))
+    .map((name) => path.join(frameworks, name));
+  for (const bundle of [app, ...helpers]) {
+    const xml = yield* fs.readFileString(path.join(bundle, "Contents/Info.plist"));
+    const info = yield* Effect.try({
+      try: () => decodeBundle(Plist.parse(xml)),
+      catch: (cause) => new MachOUuidError({ path: bundle, cause }),
+    });
+    const executable = path.join(bundle, "Contents/MacOS", info.CFBundleExecutable);
+    if (
+      path.basename(info.CFBundleExecutable) !== info.CFBundleExecutable ||
+      (yield* fs.realPath(executable)) !== executable
+    ) {
+      return yield* new MachOUuidError({
+        path: executable,
+        cause: "Unexpected executable path or symlink",
+      });
+    }
+    const bytes = yield* fs.readFile(executable);
+    const patched = yield* Effect.try({
+      try: () => patchMachOUuids(bytes, info.CFBundleIdentifier, path.relative(app, executable)),
+      catch: (cause) => new MachOUuidError({ path: executable, cause }),
+    });
+    yield* fs.writeFile(executable, patched);
+  }
+});
+
 const afterPackEffect = Effect.fn("macosAfterPack")(function* (context: AfterPackContext) {
   yield* pinUnpackedAssetTimes(context);
   yield* Effect.tryPromise({
     try: () => prepareServerCompileCache(context),
     catch: (cause) => new ServerCompileCacheError({ cause }),
   });
+  // Universal builds run this hook for both temporary apps and again for the merged app.
+  if (!/-(x64|arm64)-temp$/.test(context.appOutDir)) yield* assignExecutableUuids(context);
 });
 
 export default function afterPack(context: AfterPackContext): Promise<void> {
