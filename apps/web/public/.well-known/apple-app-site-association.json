@@ -1,0 +1,14 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": [
+          "ARK85ZXQ4Z.com.workmoor.desktop",
+          "ARK85ZXQ4Z.com.workmoor.desktop.preview",
+          "ARK85ZXQ4Z.com.workmoor.desktop.dev"
+        ],
+        "components": [{ "/": "/threads/*" }]
+      }
+    ]
+  }
+}

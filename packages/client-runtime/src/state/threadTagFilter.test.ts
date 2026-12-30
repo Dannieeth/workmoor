@@ -1,0 +1,72 @@
+import { EnvironmentId, ThreadId } from "@t6tools/contracts/baseSchemas";
+import { describe, expect, it } from "vite-plus/test";
+
+import { threadKey } from "./entities.ts";
+import { hiddenThreadKeys, NO_HIDDEN_THREADS, visibleLinkedThreads } from "./threadTagFilter.ts";
+
+const local = EnvironmentId.make("local");
+const linked = EnvironmentId.make("linked");
+
+const thread = (
+  id: string,
+  tags: Array<string>,
+  parent?: { readonly id: string; readonly relationship: "fork" | "subagent" },
+) => ({
+  id: ThreadId.make(id),
+  tags,
+  lineage: {
+    parentThreadId: parent === undefined ? null : ThreadId.make(parent.id),
+    relationshipToParent: parent?.relationship ?? null,
+    rootThreadId: ThreadId.make(parent?.id ?? id),
+  },
+});
+
+const localThreads = [
+  thread("private", ["private"]),
+  thread("private-subagent", [], { id: "private", relationship: "subagent" }),
+  thread("private-fork", [], { id: "private", relationship: "fork" }),
+  thread("plain", []),
+  thread("plain-private-side-chat", ["private"], { id: "plain", relationship: "subagent" }),
+];
+const linkedThreads = [thread("linked-client", ["client"])];
+const hiddenIds = (localTags: Array<string> | null, linkedTags: Array<string> | null) =>
+  [
+    ...hiddenThreadKeys([
+      { environmentId: local, threads: localThreads, hiddenTags: localTags },
+      { environmentId: linked, threads: linkedThreads, hiddenTags: linkedTags },
+    ]),
+  ].toSorted();
+const key = (environmentId: EnvironmentId, id: string) =>
+  threadKey({ environmentId, threadId: ThreadId.make(id) });
+
+describe("hiddenThreadKeys", () => {
+  it("hides a tagged thread with its subagents, but not its forks", () => {
+    expect(hiddenIds(["private"], null)).toEqual(
+      [key(local, "private"), key(local, "private-subagent")].toSorted(),
+    );
+  });
+
+  it("applies each environment's own tags", () => {
+    expect(hiddenIds(null, ["client", "private"])).toEqual([key(linked, "linked-client")]);
+  });
+
+  it("judges loaded PR rows by visibility and leaves out unloaded rows while hiding", () => {
+    const hidden = hiddenThreadKeys([
+      { environmentId: local, threads: localThreads, hiddenTags: ["private"] },
+    ]);
+    const rows = [
+      { id: ThreadId.make("private-subagent") },
+      { id: ThreadId.make("plain-private-side-chat") },
+      { id: ThreadId.make("off-shell") },
+    ];
+    const loaded = localThreads.map((entry) => ({ environmentId: local, threadId: entry.id }));
+    const visible = (hiding: boolean) =>
+      visibleLinkedThreads(rows, local, loaded, hidden, hiding).map((row) => row.id);
+    expect(visible(true)).toEqual(["plain-private-side-chat"]);
+    // Another machine hides tags while nothing here is hidden: unloaded rows still stay out.
+    expect(
+      visibleLinkedThreads(rows, local, loaded, NO_HIDDEN_THREADS, true).map((row) => row.id),
+    ).toEqual(["private-subagent", "plain-private-side-chat"]);
+    expect(visibleLinkedThreads(rows, local, loaded, NO_HIDDEN_THREADS, false)).toBe(rows);
+  });
+});

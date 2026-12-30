@@ -1,0 +1,436 @@
+import { EnvironmentId, ProjectId } from "@t6tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t6tools/contracts/providerInstance";
+import type { ServerProvider } from "@t6tools/contracts/server";
+import { SourceControlProviderKind } from "@t6tools/contracts/sourceControl";
+import { mSource, type M } from "gt-i18n";
+import { describe, expect, it } from "vite-plus/test";
+
+import type { EnvironmentProject } from "./models.ts";
+import { projectHasReadyProvider, resolveNewThreadProject } from "./newThreadProject.ts";
+import {
+  buildProjectGroups,
+  derivePhysicalProjectKey,
+  findProjectGroup,
+  isRepositoryRootProject,
+  isSubfolderOfRepositoryGroup,
+  resolveGroupDefaultProject,
+  resolveScratchProjectScopeKey,
+  type ProjectGroupingSettings,
+} from "./projectGrouping.ts";
+
+const environmentId = EnvironmentId.make("environment");
+
+const repositoryIdentity = {
+  canonicalKey: "github.com/t6tools/t6code",
+  locator: {
+    source: "git-remote" as const,
+    remoteName: "upstream",
+    remoteUrl: "https://github.com/t6tools/t6code.git",
+  },
+  provider: SourceControlProviderKind.make("github"),
+  owner: "t6tools",
+  name: "t6code",
+  displayName: "Workmoor",
+};
+
+function makeProject(
+  id: string,
+  workspaceRoot: string,
+  overrides: Partial<EnvironmentProject> = {},
+): EnvironmentProject {
+  return {
+    environmentId,
+    id: ProjectId.make(id),
+    title: id,
+    workspaceRoot,
+    repositoryIdentity,
+    defaultModelSelection: null,
+    scripts: [],
+    createdAt: "2026-07-01T00:00:00.000Z",
+    updatedAt: "2026-07-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function settings(
+  mode: ProjectGroupingSettings["sidebarProjectGroupingMode"],
+  overrides: ProjectGroupingSettings["sidebarProjectGroupingOverrides"] = {},
+): ProjectGroupingSettings {
+  return {
+    sidebarProjectGroupingMode: mode,
+    sidebarProjectGroupingOverrides: overrides,
+  };
+}
+
+describe("buildProjectGroups", () => {
+  it.each(["repository"] as const)(
+    "coalesces scratch homes in %s mode without merging ordinary same-title projects",
+    (mode) => {
+      const remoteEnvironmentId = EnvironmentId.make("remote");
+      const projects = [
+        makeProject("scratch-local", "/local/scratch", {
+          title: "No project",
+          isScratch: true,
+          repositoryIdentity: null,
+        }),
+        makeProject("scratch-remote", "/remote/scratch", {
+          title: "No project",
+          environmentId: remoteEnvironmentId,
+          isScratch: true,
+        }),
+        makeProject("scratch-duplicate", "/remote/scratch/", {
+          title: "No project",
+          environmentId: remoteEnvironmentId,
+          isScratch: true,
+          repositoryIdentity: null,
+          updatedAt: "2026-07-02T00:00:00.000Z",
+        }),
+        makeProject("ordinary", "/ordinary", { title: "No project" }),
+        makeProject("reserved-collision", "/other", {
+          title: "No project",
+          repositoryIdentity: { ...repositoryIdentity, canonicalKey: "\0no-project" },
+        }),
+      ];
+      const groups = buildProjectGroups({
+        projects,
+        groupScratchProjects: true,
+        settings: settings(mode, { [derivePhysicalProjectKey(projects[0]!)]: "separate" }),
+        preferredEnvironmentId: remoteEnvironmentId,
+      });
+      expect(groups).toHaveLength(3);
+      const scratch = groups.find((group) => group.representative.isScratch)!;
+      expect(scratch.label).toBe("No project");
+      expect(scratch.representative.id).toBe(projects[2]?.id);
+      expect(scratch.members).toHaveLength(2);
+      expect(scratch.memberProjectRefs).toEqual(
+        projects.slice(0, 3).map((project) => ({
+          environmentId: project.environmentId,
+          projectId: project.id,
+        })),
+      );
+      expect(resolveScratchProjectScopeKey(derivePhysicalProjectKey(projects[1]!), projects)).toBe(
+        scratch.key,
+      );
+      expect(resolveScratchProjectScopeKey(derivePhysicalProjectKey(projects[3]!), projects)).toBe(
+        derivePhysicalProjectKey(projects[3]!),
+      );
+      expect(groups.filter((group) => !group.representative.isScratch)).toHaveLength(2);
+    },
+  );
+
+  it("translates default scratch names in separate groups and keeps custom titles", () => {
+    const bracketed: M = (encodedMsg, options) => {
+      const english = mSource(encodedMsg, options);
+      return `[${english}]` as typeof english;
+    };
+    const groups = buildProjectGroups(
+      {
+        projects: [
+          makeProject("scratch-default", "/scratch/a", {
+            title: "No project",
+            isScratch: true,
+            repositoryIdentity: null,
+          }),
+          makeProject("scratch-named", "/scratch/b", {
+            title: "Sketches",
+            hasCustomTitle: true,
+            isScratch: true,
+            repositoryIdentity: null,
+          }),
+          makeProject("scratch-reset", "/scratch/c", {
+            title: "No project",
+            hasCustomTitle: true,
+            isScratch: true,
+            repositoryIdentity: null,
+          }),
+        ],
+        settings: settings("repository"),
+      },
+      bracketed,
+    );
+    expect(groups.map((group) => group.label)).toEqual([
+      "[No project]",
+      "Sketches",
+      "[No project]",
+    ]);
+  });
+
+  it("preserves every physical clone as a selectable member in repository modes", () => {
+    const projects = [
+      makeProject("t6code", "/work/t6code"),
+      makeProject("t6code-2", "/work/t6code-2"),
+      makeProject("t6code-3", "/work/t6code-3"),
+    ];
+
+    for (const mode of ["repository", "repository_path"] as const) {
+      const groups = buildProjectGroups({ projects, settings: settings(mode) });
+      expect(groups).toHaveLength(1);
+      expect(groups[0]?.members.map((member) => member.project.id)).toEqual([
+        "t6code",
+        "t6code-2",
+        "t6code-3",
+      ]);
+      expect(groups[0]?.memberProjectRefs).toHaveLength(3);
+    }
+  });
+
+  it("represents a repository group by its root checkout, even when it was added last", () => {
+    const remoteEnvironmentId = EnvironmentId.make("remote");
+    const local = { ...repositoryIdentity, rootPath: "/work/workspace" };
+    const remote = { ...repositoryIdentity, rootPath: "/srv/workspace" };
+    const archivedTool = makeProject("old-tool", "/work/workspace/_archive/old-tool", {
+      repositoryIdentity: local,
+    });
+    const app = makeProject("app-a", "/work/workspace/app-a", { repositoryIdentity: local });
+    const remoteApp = makeProject("remote-app", "/srv/workspace/app-a", {
+      environmentId: remoteEnvironmentId,
+      repositoryIdentity: remote,
+    });
+    const remoteRoot = makeProject("remote-root", "/srv/workspace", {
+      environmentId: remoteEnvironmentId,
+      repositoryIdentity: remote,
+    });
+    const root = makeProject("workspace", "/work/workspace", { repositoryIdentity: local });
+    const representativeOf = (
+      projects: ReadonlyArray<EnvironmentProject>,
+      preferredEnvironmentId: EnvironmentId | null = null,
+    ) =>
+      buildProjectGroups({ projects, settings: settings("repository"), preferredEnvironmentId })[0]
+        ?.representative.id;
+
+    expect(representativeOf([archivedTool, app, root])).toBe("workspace");
+    expect(representativeOf([archivedTool, app, remoteApp, remoteRoot, root], environmentId)).toBe(
+      "workspace",
+    );
+    expect(
+      representativeOf([archivedTool, app, remoteApp, remoteRoot, root], remoteEnvironmentId),
+    ).toBe("remote-root");
+    // A local root is not worth leaving the current environment for.
+    expect(representativeOf([archivedTool, root, remoteApp], remoteEnvironmentId)).toBe(
+      "remote-app",
+    );
+    expect(representativeOf([archivedTool, app])).toBe("old-tool");
+
+    const archivedRoot = { ...root, archivedAt: "2026-04-01T00:00:00.000Z" };
+    expect(representativeOf([archivedRoot, app, remoteRoot])).toBe("remote-root");
+    expect(representativeOf([archivedRoot, remoteApp], environmentId)).toBe("remote-app");
+    expect(
+      representativeOf(
+        [archivedRoot, { ...remoteApp, archivedAt: "2026-04-01T00:00:00.000Z" }],
+        environmentId,
+      ),
+    ).toBe("workspace");
+
+    // A new thread with no current or last-used project starts from the first project's group.
+    const all = [archivedTool, app, remoteApp, remoteRoot, root];
+    expect(resolveGroupDefaultProject(archivedTool, all, settings("repository")).id).toBe(
+      "workspace",
+    );
+    expect(resolveGroupDefaultProject(remoteApp, all, settings("repository")).id).toBe(
+      "remote-root",
+    );
+    expect(resolveGroupDefaultProject(archivedTool, all, settings("separate")).id).toBe("old-tool");
+  });
+
+  it("moves a new thread off a machine only once none of its providers can run it", () => {
+    const local = makeProject("local", "/work/demo", { repositoryIdentity });
+    const remote = makeProject("remote", "/srv/demo", {
+      environmentId: EnvironmentId.make("remote"),
+      repositoryIdentity,
+    });
+    const provider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-04-01T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+    };
+    const opensOn = (localProvider: ServerProvider, remoteConnected = true) =>
+      resolveNewThreadProject({
+        project: local,
+        projects: [local, remote],
+        settings: settings("repository"),
+        hasReadyProvider: (project) =>
+          project === local
+            ? projectHasReadyProvider(true, { providers: [localProvider] }, project.id)
+            : projectHasReadyProvider(remoteConnected, { providers: [provider] }, project.id),
+      }).id;
+
+    const disabled = { ...provider, enabled: false };
+    expect(opensOn(provider)).toBe("local");
+    expect(opensOn(disabled)).toBe("remote");
+    expect(opensOn(disabled, false)).toBe("local");
+    // A restarted server reports this until its first check finishes.
+    const unchecked = { installed: false, status: "warning", auth: { status: "unknown" } } as const;
+    expect(opensOn({ ...provider, ...unchecked })).toBe("local");
+    // The check finished, but found no account to run a model on. Old models stay listed.
+    const model = { slug: "old", name: "Old", isCustom: false, capabilities: null };
+    const checked = { ...provider, ...unchecked, installed: true, version: "1.0.0" };
+    expect(opensOn(checked)).toBe("remote");
+    expect(opensOn({ ...checked, models: [model] })).toBe("remote");
+    expect(opensOn({ ...checked, models: [model], modelsRetained: true })).toBe("local");
+  });
+
+  it("groups UNC checkouts against git's forward-slash UNC repository root", () => {
+    const uncIdentity = {
+      ...repositoryIdentity,
+      rootPath: "//localhost/C$/work/workspace",
+    };
+    const root = makeProject("workspace", "\\\\localhost\\C$\\work\\workspace", {
+      repositoryIdentity: uncIdentity,
+    });
+    const web = makeProject("web", "\\\\LOCALHOST\\C$\\WORK\\WORKSPACE\\apps\\web", {
+      repositoryIdentity: uncIdentity,
+    });
+    const api = makeProject("api", "\\\\localhost\\C$\\work\\workspace\\apps\\api", {
+      repositoryIdentity: uncIdentity,
+    });
+
+    const groups = buildProjectGroups({
+      projects: [root, web, api],
+      settings: settings("repository_path"),
+    });
+    expect(groups.map((group) => group.key)).toEqual([
+      "github.com/t6tools/t6code",
+      "github.com/t6tools/t6code::apps/web",
+      "github.com/t6tools/t6code::apps/api",
+    ]);
+    expect(isRepositoryRootProject(root)).toBe(true);
+    expect(isRepositoryRootProject(web)).toBe(false);
+    expect(isSubfolderOfRepositoryGroup("github.com/t6tools/t6code", web)).toBe(true);
+  });
+
+  it("does not treat other shares, sibling folders or POSIX `//` roots as UNC repository members", () => {
+    const uncIdentity = { ...repositoryIdentity, rootPath: "//localhost/C$/work/workspace" };
+    const cases = [
+      makeProject("other-share", "\\\\localhost\\D$\\work\\workspace\\apps\\web", {
+        repositoryIdentity: uncIdentity,
+      }),
+      makeProject("sibling-prefix", "\\\\localhost\\C$\\work\\workspace-extra\\apps\\web", {
+        repositoryIdentity: uncIdentity,
+      }),
+      makeProject("posix-double-slash", "/work/workspace/apps/web", {
+        repositoryIdentity: { ...repositoryIdentity, rootPath: "//work/workspace" },
+      }),
+    ];
+    for (const project of cases) {
+      expect(isSubfolderOfRepositoryGroup("github.com/t6tools/t6code", project)).toBe(false);
+    }
+  });
+
+  it("keeps a fork apart from its upstream checkout and labels it by its own remote", () => {
+    const fork = makeProject("fork", "/work/t6code-fork", {
+      repositoryIdentity: {
+        ...repositoryIdentity,
+        origin: {
+          canonicalKey: "github.com/julius/t6code-fork",
+          displayName: "julius/t6code-fork",
+        },
+      },
+    });
+    const forkWorktree = makeProject("fork-2", "/work/t6code-fork-2", {
+      repositoryIdentity: fork.repositoryIdentity,
+    });
+    const projects = [makeProject("t6code", "/work/t6code"), fork, forkWorktree];
+
+    const groups = buildProjectGroups({ projects, settings: settings("repository") });
+    expect(groups.map((group) => group.key)).toEqual([
+      "github.com/t6tools/t6code",
+      "github.com/julius/t6code-fork",
+    ]);
+    expect(groups[1]?.members.map((member) => member.project.id)).toEqual(["fork", "fork-2"]);
+    expect(groups[1]?.label).toBe("julius/t6code-fork");
+  });
+
+  it("applies a physical-project override without dropping its siblings", () => {
+    const first = makeProject("t6code", "/work/t6code");
+    const second = makeProject("t6code-2", "/work/t6code-2");
+    const third = makeProject("t6code-3", "/work/t6code-3");
+    const groups = buildProjectGroups({
+      projects: [first, second, third],
+      settings: settings("repository", {
+        [derivePhysicalProjectKey(second)]: "separate",
+      }),
+    });
+
+    expect(groups).toHaveLength(2);
+    expect(groups.flatMap((group) => group.members.map((member) => member.project.id))).toEqual([
+      "t6code",
+      "t6code-3",
+      "t6code-2",
+    ]);
+  });
+
+  it.each(["repository", "separate"] as const)(
+    "keeps a project and its device copies in one group in %s mode, led by the home device",
+    (mode) => {
+      const device = EnvironmentId.make("device");
+      const home = makeProject("home", "/work/shop", { repositoryIdentity: null });
+      const copy = makeProject("copy", "/srv/shop", {
+        environmentId: device,
+        repositoryIdentity: null,
+      });
+      const build = (projects: ReadonlyArray<EnvironmentProject>) =>
+        buildProjectGroups({ projects, settings: settings(mode), preferredEnvironmentId: device });
+      const linked = build([
+        {
+          ...copy,
+          deviceHome: { environmentId, projectId: home.id, label: "Home" },
+        },
+        { ...home, devices: [{ environmentId: device, projectId: copy.id, label: "Device" }] },
+      ]);
+      expect(linked).toHaveLength(1);
+      expect(linked[0]?.representative.id).toBe("home");
+      expect(linked[0]?.members).toHaveLength(2);
+
+      // The page that removes the last device must not lose its project.
+      const separate = build([copy, home]);
+      expect(separate).toHaveLength(2);
+      const pages = separate.map((entry) => ({
+        projectKey: entry.key,
+        memberProjects: entry.members.map(({ project }) => project),
+      }));
+      expect(findProjectGroup(pages, linked[0]!.key)?.memberProjects[0]?.id).toBe("home");
+    },
+  );
+
+  it("dedupes stale registrations at one physical path using the freshest project", () => {
+    const stale = makeProject("stale", "/work/t6code", {
+      repositoryIdentity: null,
+      updatedAt: "2026-07-01T00:00:00.000Z",
+    });
+    const fresh = makeProject("fresh", "/work/t6code/", {
+      updatedAt: "2026-07-02T00:00:00.000Z",
+    });
+
+    const groups = buildProjectGroups({
+      projects: [stale, fresh],
+      settings: settings("repository"),
+    });
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.members).toHaveLength(1);
+    expect(groups[0]?.representative.id).toBe("fresh");
+    expect(groups[0]?.memberProjectRefs).toHaveLength(2);
+  });
+});
+
+describe("project pins and archives", () => {
+  const at = "2026-07-02T00:00:00.000Z";
+  const remote = EnvironmentId.make("remote");
+  const group = (...projects: EnvironmentProject[]) =>
+    buildProjectGroups({ projects, settings: settings("repository") })[0]!;
+
+  it("keeps a project visible while its machines disagree", () => {
+    const local = makeProject("local", "/work/t6code");
+    const other = makeProject("remote", "/work/t6code", { environmentId: remote });
+    const partial = group({ ...local, pinnedAt: at, archivedAt: at }, other);
+    expect(partial).toMatchObject({ pinned: true, archived: false });
+    expect(group({ ...local, archivedAt: at }, { ...other, archivedAt: at }).archived).toBe(true);
+  });
+});

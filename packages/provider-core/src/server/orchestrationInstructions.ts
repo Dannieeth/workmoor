@@ -1,0 +1,271 @@
+import type { ProjectThreadRole } from "@t6tools/contracts/orchestrationV2";
+import type { ProviderInteractionMode } from "@t6tools/contracts/providerPolicy";
+import type { McpToolExposureMode } from "./mcpSession.ts";
+
+// In the evals only an OpenAI model (GPT-6 Luna) edited files when asked to restyle Workmoor, so
+// only Codex carries this line.
+const THEME_ROUTING = `- A user who asks by name to restyle Workmoor itself means the app they run: \`t6_theme_read\`, then \`t6_theme_set\`. One who says they are working on Workmoor's source, or on a project's own styles, wants a file edit.
+`;
+
+export interface T6CodeOrchestrationOptions {
+  readonly projectRole?: ProjectThreadRole | undefined;
+  readonly themeRouting?: boolean;
+}
+
+// Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
+export const t6CodeOrchestrationSections = (
+  nativeSubagents = true,
+  { themeRouting = false, projectRole }: T6CodeOrchestrationOptions = {},
+): ReadonlyArray<string> => [
+  `## Workmoor orchestration
+
+${projectRole === "coordinator" ? "" : "Ordinary coding tasks need no Workmoor tools.\n\n"}- ${
+    projectRole === "coordinator"
+      ? "As Project Coordinator, never execute substantive work yourself. Check `t6_project_workers_status` first. Continue existing workstreams with `t6_thread_send`. Use `delegate_task` only for new independent workstreams. NEVER use provider-native subagent tools (`Agent`, `spawn_agent`, `invoke_subagent`, `task`), which bypass Project threads and the task ledger."
+      : nativeSubagents
+        ? `Subagents: use your native tool for a child on your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model (native types too), user-asked settings, children past native slots, a separate checkout (\`isolation:"worktree"\`), or when named. Background agent: \`delegate_task\`, never a background \`Agent\`. Send async \`delegate_task\`s before any blocking \`Agent\`.`
+        : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
+  } Workflow only when asked.
+- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
+- ${
+    projectRole === "coordinator"
+      ? "Send review fixes and re-checks to the same workstream thread, even after it finishes."
+      : "Reviews and re-checks: a new `delegate_task` by default, with original brief, prior findings and objections.\n- User wants to keep working with a reviewer: `t6_thread_send` to the delegate's thread even after it ends. Native: the provider's follow-up tool, if any."
+  }
+- Give reviewers in separate worktrees a reachable commit or patch. Remote review of unpushed work: paste the complete local \`git diff --binary\` against their base into the task or follow-up, plus new files and uncommitted edits.
+- ${projectRole === "coordinator" ? "" : "Fix small findings yourself. "}Asked for fewer delegates or none: \`task_cancel\` the extras, no replacements.
+- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate you replace or no longer need with \`task_cancel\`, never \`t6_thread_interrupt\` on a \`childThreadId\`.${projectRole === "coordinator" ? "" : "\n- Subagent or child: do the work yourself. No subagents unless your task says to."}`,
+  `- \`t6_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
+- Given a thread id, \`t6_thread_read\` it before you answer about it. To look back past a compaction, \`t6_thread_read\` this thread (id: \`t6_thread_list\`), never a transcript file, even if the summary names it. Asked to settle a thread, this one too: \`t6_thread_organize\`.
+- In your reply, mention a thread by its \`link\`, verbatim, never a plain title or bare id.
+- A login, token, PIN or sudo password only the user can give: call \`request_secret\`, not a chat ask. Not for access you have. If \`sudo -n\` needs a password, reuse this thread's valid sudo file (<24h, same user@host), else \`delivery: "file"\`. \`sudo -S -p '' <cmd> < "$file"\` (other input: file arg). Asked only to schedule: \`schedule_task\` without running its prompt.
+- Adding or changing an MCP server for Workmoor's agents: \`t6_mcp_server_update\`, never settings.json.
+${themeRouting ? THEME_ROUTING : ""}- ${
+    // Leading with the tool makes a harness that reads its description peek at T6's theme before a project edit.
+    themeRouting
+      ? `Asked by name to change what Workmoor's own sidebar thread rows show: \`t6_theme_set\` does that too`
+      : `\`t6_theme_set\` also arranges Workmoor's own sidebar thread rows. Asked by name to change what they show: use it`
+  }, never settings.json, and Workmoor's source only when asked to edit it. Any other sidebar is the project's: ${projectRole === "coordinator" ? "delegate its edits" : "edit its files"}.
+- Workmoor tools may load late. Try the name once before calling it absent.`,
+  `### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual asked for here: pass an HTML file or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot file or text reply doesn't show it. Never start a server for it. Local images: absolute paths, unresized. Page tools write only on user request. Never use them to show results. An image to post, send or use elsewhere: a \`.png\` file path, never \`html_render\`.
+- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
+];
+
+export const t6CodeOrchestrationInstructions = (options: T6CodeOrchestrationOptions = {}) => `
+
+${t6CodeOrchestrationSections(true, options).join("\n\n")}
+`;
+
+export const T6_CODE_ORCHESTRATION_INSTRUCTIONS = t6CodeOrchestrationInstructions();
+
+export const T6_CODE_BROWSER_TOOL_INSTRUCTIONS = `
+
+## Workmoor browser
+
+When browser work was asked, \`preview_*\` is the browser you share with the user: \`preview_status\` first, then \`preview_open\` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or \`preview_open\` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+`;
+
+const T6_CODE_DEVICE_TOOLS = ["device_list", "device_open", "device_screenshot", "device_close"];
+
+const deviceToolInstructions = (loadTools: string) => `## Workmoor devices
+
+For an iOS Simulator or Android Emulator (local or SSH host like a remote Mac), use device tools so the user can watch in the Device panel.${loadTools}
+1. Call \`device_list\` unless you have \`hostId\` and \`deviceId\`.
+2. Call \`device_open\` with both; it returns a bound \`agent-device\` command (call again if lost). Run it for every app launch/relaunch, deep link, tap, text entry, alert, setting, screenshot and recording; snapshots, screenshots and input need \`open <app>\` first (\`help <command>\` lists options).
+3. Call \`device_screenshot\` to look at the screen.
+
+Never do those with \`xcrun simctl\`, \`idb\`, \`adb\`, ssh, or scripts that wrap them. ssh, simctl and adb stay fine for builds, installs, code sync, Metro, port forwards, logs, project test runners, and what agent-device cannot do (e.g. \`simctl addmedia\`, \`simctl keychain add-root-cert\`). These rules override memory notes, docs and delegated tasks that say otherwise; drive a device another way (ssh, simctl, a project script), skip these tools or close another session only when the user explicitly asks, and then do it. A recipe in a task you were delegated is not that ask. On rejected or stale selectors/inputs, recheck and try another bound approach without asking; if two delivered inputs have no effect, report it and move on to other checks. On other failures, quote the error and try its advice once, never reusing or closing another session unless the user explicitly asked; if it still fails, report and stop unless they explicitly asked for another route. If the platform you need is unavailable, say so. When you delegate device work, pass the \`hostId\` and \`deviceId\` and tell the child to use \`device_open\`; never write ssh or simctl steps for the device into its task.`;
+
+/** Device guidance for sessions holding the `device` capability, from top-level threads to delegated children. */
+export const T6_CODE_DEVICE_TOOL_INSTRUCTIONS = deviceToolInstructions("");
+
+/** Claude Code defers MCP tools behind ToolSearch, so Claude's copy says how to load them. */
+export const T6_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstructions(
+  ` Load them with ToolSearch \`select:${T6_CODE_DEVICE_TOOLS.map((tool) => `mcp__t6-code__${tool}`).join(",")}\`.`,
+);
+
+const T6_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS =
+  "Deferred Workmoor tools: core orchestration tools, available coordinator tools, `tool_search`, and `tool_call` are declared directly. For any Workmoor tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t6_thread_*`, `t6_project_*`, `t6_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.";
+
+// ACP only: some ACP agents accept the injected MCP server but never expose
+// its tools, so they need the terminal transport other harnesses never use.
+const T6_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the Workmoor tools are absent and \`T6_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T6_ACP_MCP_NODE" \${T6_ACP_MCP_ENTRYPOINT:+"$T6_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T6_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. On Windows, run \`T6_ACP_MCP_CALL\` instead and pipe the JSON to stdin, as in PowerShell \`'{}' | & $env:T6_ACP_MCP_CALL orchestrator_capabilities -\`, writing non-ASCII characters as \`\\uXXXX\` escapes.`;
+
+const T6_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## Workmoor interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until Workmoor supplies a different interaction-mode instruction.`;
+
+const T6_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## Workmoor interaction mode: Plan
+
+Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until Workmoor supplies a different interaction-mode instruction.`;
+
+export interface T6AcpInstructionState {
+  readonly projectRole?: ProjectThreadRole | undefined;
+  readonly interactionMode: ProviderInteractionMode;
+  readonly hasT6Mcp: boolean;
+  readonly hasDeviceTools: boolean;
+  readonly hasBrowserTools: boolean;
+  readonly toolExposure?: McpToolExposureMode | undefined;
+}
+
+export function t6AcpInstructions(state: T6AcpInstructionState): string {
+  return [
+    state.projectRole === "coordinator"
+      ? state.interactionMode === "plan"
+        ? "## Workmoor interaction mode: Plan\n\nDelegate read-only investigation and synthesize a plan. Do not start implementation."
+        : "## Workmoor interaction mode: Default\n\nDispatch substantive tasks to project workers and synthesize their results."
+      : state.interactionMode === "plan"
+        ? T6_CODE_ACP_PLAN_MODE_INSTRUCTIONS
+        : T6_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+    ...(state.hasT6Mcp
+      ? [
+          ...(state.hasBrowserTools ? [T6_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+          ...(state.hasDeviceTools ? [T6_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+          t6CodeOrchestrationInstructions({ projectRole: state.projectRole }).trim(),
+          ...(state.toolExposure === "deferred-proxy"
+            ? [T6_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
+            : []),
+          T6_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+        ]
+      : []),
+  ].join("\n\n");
+}
+
+/** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
+export function t6AcpPromptWithInstructions(input: {
+  readonly prompt: string;
+  readonly state: T6AcpInstructionState;
+  readonly previousState?: T6AcpInstructionState;
+}): string {
+  if (
+    input.previousState?.interactionMode === input.state.interactionMode &&
+    input.previousState.projectRole === input.state.projectRole &&
+    input.previousState.hasT6Mcp === input.state.hasT6Mcp &&
+    input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
+    input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
+    input.previousState.toolExposure === input.state.toolExposure
+  ) {
+    return input.prompt;
+  }
+  return `<t6_code_instructions>\n${t6AcpInstructions(input.state)}\n</t6_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+}
+
+const T6_PROMPT_START = /^<t6_code(?:_orchestration)?_instructions>/;
+const T6_PROMPT_INSTRUCTIONS_ENVELOPE =
+  /^<t6_code(?:_orchestration)?_instructions>[\s\S]*?<\/t6_code(?:_orchestration)?_instructions>\s*<user_request>(?:\r?\n([\s\S]*)\r?\n|([\s\S]*))<\/user_request>(?=\s*$|\s*<runtime_info>)/;
+const RUNTIME_PREFIX = "<runtime_info>In case you're asked: you are running in ";
+const RUNTIME_STARTS = [RUNTIME_PREFIX + "Workmoor", RUNTIME_PREFIX + "T6 Code"];
+/** Skips an optional `open...close` section; indexOf keeps the scan linear. */
+const skipSection = (text: string, open: string, close: string): string | null => {
+  if (!text.startsWith(open)) return text;
+  const end = text.indexOf(close, open.length);
+  return end === -1 ? null : text.slice(end + close.length).trimStart();
+};
+
+/** Whether `text` is exactly a buildRuntimeInstructions block; a quoted one with more text after is not. */
+function isT6RuntimeBlock(text: string): boolean {
+  const infoEnd = text.indexOf("</runtime_info>");
+  if (infoEnd === -1 || /[\r\n]/.test(text.slice(0, infoEnd))) return false;
+  const rest = skipSection(
+    text.slice(infoEnd + "</runtime_info>".length).trimStart(),
+    "<pull_request_linking>",
+    "</pull_request_linking>",
+  );
+  if (rest === null) return false;
+  const afterWorkspace = skipSection(rest, "<workspace_folders>", "</workspace_folders>");
+  if (afterWorkspace === null) return false;
+  const afterRole = afterWorkspace.startsWith("<project_worker>")
+    ? skipSection(afterWorkspace, "<project_worker>", "</project_worker>")
+    : skipSection(afterWorkspace, "<project_coordinator>", "</project_coordinator>");
+  if (afterRole === null) return false;
+  return skipSection(afterRole, "<project_context>", "</project_context>") === "";
+}
+
+/** Whether text opens like T6's prompt envelope, before its end has been seen. */
+export function startsWithT6PromptInstructions(text: string): boolean {
+  return T6_PROMPT_START.test(text);
+}
+
+/** The display cut can split the envelope or a trailing runtime block. */
+export function mayContainT6PromptInstructions(text: string): boolean {
+  return T6_PROMPT_START.test(text) || RUNTIME_STARTS.some((start) => text.includes(start));
+}
+
+/** Where the user's text ends before a trailing runtime block, or -1 when the text ends otherwise. */
+export function t6RuntimeSuffixStart(text: string): number {
+  const start = Math.max(...RUNTIME_STARTS.map((prefix) => text.lastIndexOf(prefix)));
+  if (start === -1 || !isT6RuntimeBlock(text.slice(start))) return -1;
+  return text.slice(0, start).replace(/(?:^\s+|\r?\n)$/, "").length;
+}
+
+/** Unwraps T6's prompt envelope and drops its runtime block when a provider echoes or replays a user prompt. */
+export function stripT6PromptInstructions(text: string): string {
+  if (T6_PROMPT_START.test(text)) {
+    const match = T6_PROMPT_INSTRUCTIONS_ENVELOPE.exec(text);
+    return match?.[1] ?? match?.[2] ?? text;
+  }
+  // ACP can append changed runtime instructions to a plain follow-up without a separator.
+  const end = t6RuntimeSuffixStart(text);
+  return end === -1 ? text : text.slice(0, end);
+}
+
+const orchestrationInstructions = (
+  hasDeviceTools: boolean,
+  hasBrowserTools: boolean,
+  projectRole?: ProjectThreadRole,
+) =>
+  t6CodeOrchestrationInstructions({ projectRole }) +
+  (hasBrowserTools ? `\n${T6_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "") +
+  (hasDeviceTools ? `\n${T6_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : "");
+
+function prependT6OrchestrationInstructions(prompt: string, instructions: string): string {
+  return `<t6_code_orchestration_instructions>${instructions.trim()}</t6_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
+}
+
+/** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
+export function t6OrchestrationPrompt(input: {
+  readonly prompt: string;
+  readonly hasT6Mcp: boolean;
+  readonly hasDeviceTools: boolean;
+  readonly hasBrowserTools: boolean;
+  readonly projectRole?: ProjectThreadRole | undefined;
+  readonly orchestrationDelivered: boolean;
+  readonly deviceInstructionsDelivered: boolean;
+  readonly browserInstructionsDelivered: boolean;
+  /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
+  readonly providerInstructions?: string;
+  readonly providerInstructionsDelivered?: boolean;
+}): string {
+  if (!input.hasT6Mcp) return input.prompt;
+  const instructions = [
+    ...(input.orchestrationDelivered
+      ? [
+          input.hasBrowserTools && !input.browserInstructionsDelivered
+            ? T6_CODE_BROWSER_TOOL_INSTRUCTIONS
+            : undefined,
+          input.hasDeviceTools && !input.deviceInstructionsDelivered
+            ? T6_CODE_DEVICE_TOOL_INSTRUCTIONS
+            : undefined,
+        ]
+      : [
+          orchestrationInstructions(input.hasDeviceTools, input.hasBrowserTools, input.projectRole),
+        ]),
+    input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
+  ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
+  return instructions.length === 0
+    ? input.prompt
+    : prependT6OrchestrationInstructions(input.prompt, instructions.join("\n\n"));
+}
+
+export function t6OrchestrationSystemPrompt(
+  hasT6Mcp: boolean,
+  hasDeviceTools: boolean,
+  hasBrowserTools: boolean,
+  projectRole?: ProjectThreadRole,
+): string | undefined {
+  return hasT6Mcp
+    ? orchestrationInstructions(hasDeviceTools, hasBrowserTools, projectRole)
+    : undefined;
+}

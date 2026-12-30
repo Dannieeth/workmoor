@@ -1,0 +1,12 @@
+{
+  "name": "@t6tools/secret-provider-definitions",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./registry": "./src/registry.ts"
+  },
+  "dependencies": {
+    "@t6tools/secret-provider-core": "workspace:*",
+    "@t6tools/secret-provider-onepassword": "workspace:*"
+  }
+}

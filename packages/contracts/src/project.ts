@@ -1,0 +1,807 @@
+import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Struct from "effect/Struct";
+import { ThreadToolOverrides } from "./agentTools.ts";
+import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
+import { ModelSelection } from "./modelSelection.ts";
+import { RuntimeMode } from "./providerPolicy.ts";
+import {
+  CommandId,
+  EnvironmentId,
+  ForwardCompatibleUnion,
+  isUnknownUnionMember,
+  IsoDateTime,
+  NonBlankString,
+  NonNegativeInt,
+  PositiveInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TrimmedString,
+  type UnknownUnionMember,
+} from "./baseSchemas.ts";
+
+const PROJECT_SEARCH_ENTRIES_MAX_LIMIT = 200;
+const PROJECT_SEARCH_CONTENTS_MAX_LIMIT = 500;
+export const PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH = 256;
+const PROJECT_FILE_PATH_MAX_LENGTH = 4096;
+
+export const ProjectScriptIcon = Schema.Literals([
+  "play",
+  "test",
+  "lint",
+  "configure",
+  "build",
+  "debug",
+]);
+export type ProjectScriptIcon = typeof ProjectScriptIcon.Type;
+
+export const ProjectWorkerTaskRole = Schema.Literals([
+  "implementation",
+  "research",
+  "review",
+  "design",
+  "test",
+  "general",
+]);
+export type ProjectWorkerTaskRole = typeof ProjectWorkerTaskRole.Type;
+
+export const PROJECT_WORKTREE_INCLUDE_MAX = 64;
+export const PROJECT_MAX_CONCURRENT_WORKERS_LIMIT = 10;
+export const DEFAULT_PROJECT_MAX_CONCURRENT_WORKERS = 3;
+
+export const ProjectRoleProfile = Schema.Struct({
+  runtimeMode: Schema.optional(Schema.NullOr(RuntimeMode)),
+  isolation: Schema.optional(Schema.NullOr(Schema.Literals(["worktree", "shared"]))),
+  toolOverrides: Schema.optional(Schema.NullOr(ThreadToolOverrides)),
+  instructions: Schema.optional(Schema.NullOr(Schema.String)),
+  /** When true, dispatch refuses providers without enforced Layer-2 tool gating. */
+  requireEnforcedToolGating: Schema.optional(Schema.Boolean),
+});
+export type ProjectRoleProfile = typeof ProjectRoleProfile.Type;
+
+export const ProjectRoleProfiles = Schema.Struct({
+  implementation: Schema.optional(Schema.NullOr(ProjectRoleProfile)),
+  research: Schema.optional(Schema.NullOr(ProjectRoleProfile)),
+  review: Schema.optional(Schema.NullOr(ProjectRoleProfile)),
+  design: Schema.optional(Schema.NullOr(ProjectRoleProfile)),
+  test: Schema.optional(Schema.NullOr(ProjectRoleProfile)),
+  general: Schema.optional(Schema.NullOr(ProjectRoleProfile)),
+});
+export type ProjectRoleProfiles = typeof ProjectRoleProfiles.Type;
+
+export const ProjectWorktreePolicy = Schema.Struct({
+  /** Default isolation for all worker threads dispatched by the coordinator. */
+  workerDefaultIsolation: Schema.Literals(["worktree", "shared"]),
+  /** Repo-relative glob patterns of gitignored files (e.g. .env.local) copied into new worktrees. */
+  includePatterns: Schema.Array(TrimmedNonEmptyString).check(
+    Schema.isMaxLength(PROJECT_WORKTREE_INCLUDE_MAX),
+  ),
+  /** Maximum number of concurrently running worker threads for this project. */
+  maxConcurrentWorkers: PositiveInt.check(
+    Schema.isLessThanOrEqualTo(PROJECT_MAX_CONCURRENT_WORKERS_LIMIT),
+  ),
+  /** Per-role execution settings and instructions. */
+  roleProfiles: Schema.optional(ProjectRoleProfiles),
+  /** When true, all coordinator worker dispatches require providers with enforced Layer-2 tool gating. */
+  requireEnforcedToolGating: Schema.optional(Schema.Boolean),
+});
+export type ProjectWorktreePolicy = typeof ProjectWorktreePolicy.Type;
+
+export const ProjectWorkerRoleModelSelections = Schema.Struct({
+  implementation: Schema.optional(Schema.NullOr(ModelSelection)),
+  research: Schema.optional(Schema.NullOr(ModelSelection)),
+  review: Schema.optional(Schema.NullOr(ModelSelection)),
+  design: Schema.optional(Schema.NullOr(ModelSelection)),
+  test: Schema.optional(Schema.NullOr(ModelSelection)),
+  general: Schema.optional(Schema.NullOr(ModelSelection)),
+});
+export type ProjectWorkerRoleModelSelections = typeof ProjectWorkerRoleModelSelections.Type;
+
+export const PROJECT_DEVICES_MAX = 8;
+
+/** A copy of the project on another of the user's machines. */
+export const ProjectDevice = Schema.Struct({
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  /** The device's name when it was last reached, shown while it is offline. */
+  label: TrimmedNonEmptyString,
+});
+export type ProjectDevice = typeof ProjectDevice.Type;
+
+/** The project this copy belongs to, on the device that holds its coordinator. */
+export const ProjectDeviceHome = ProjectDevice;
+export type ProjectDeviceHome = typeof ProjectDeviceHome.Type;
+
+export const ProjectDevices = Schema.Array(ProjectDevice).check(
+  Schema.isMaxLength(PROJECT_DEVICES_MAX),
+);
+export type ProjectDevices = typeof ProjectDevices.Type;
+
+export const ProjectScript = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  command: TrimmedNonEmptyString,
+  icon: ProjectScriptIcon,
+  runOnWorktreeCreate: Schema.Boolean,
+  runOnSettle: Schema.optional(Schema.Boolean),
+  stopOnSettle: Schema.optional(Schema.Boolean),
+  async: Schema.optional(Schema.Boolean),
+  previewUrl: Schema.optional(TrimmedNonEmptyString),
+  autoOpenPreview: Schema.optional(Schema.Boolean),
+});
+export type ProjectScript = typeof ProjectScript.Type;
+
+export const PROJECT_TRACKED_FOLDERS_MAX = 128;
+
+/**
+ * A folder the project works in besides its home folder. Paths are absolute and only mean
+ * something on the project's own environment. Git folders get their own history and review.
+ */
+export const ProjectTrackedFolder = Schema.Struct({
+  path: NonBlankString,
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  /**
+   * The server found this repository inside the project folder and keeps the entry in step with
+   * the disk. Absent on a folder someone added.
+   */
+  discovered: Schema.optional(Schema.Boolean),
+});
+export type ProjectTrackedFolder = typeof ProjectTrackedFolder.Type;
+
+/** The folders a caller adds to a project. Which repositories sit inside it is the server's to say. */
+export const ProjectAddedFolders = Schema.Array(
+  ProjectTrackedFolder.mapFields(Struct.omit(["discovered"])),
+).check(Schema.isMaxLength(PROJECT_TRACKED_FOLDERS_MAX));
+
+export const ProjectTrackedFolders = Schema.Array(ProjectTrackedFolder).check(
+  Schema.isMaxLength(PROJECT_TRACKED_FOLDERS_MAX),
+);
+
+export const ProjectIconColor = Schema.Literals([
+  "gray",
+  "red",
+  "orange",
+  "amber",
+  "yellow",
+  "lime",
+  "green",
+  "emerald",
+  "teal",
+  "cyan",
+  "sky",
+  "blue",
+  "indigo",
+  "violet",
+  "purple",
+  "fuchsia",
+  "pink",
+  "rose",
+]);
+export type ProjectIconColor = typeof ProjectIconColor.Type;
+
+const ProjectLucideIconName = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(64),
+  Schema.isPattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+);
+
+const ProjectEmoji = TrimmedNonEmptyString.check(Schema.isMaxLength(32));
+
+// Grapheme-count validation belongs to the server command boundary, not snapshot decoding.
+export const ProjectMonogramText = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(32),
+  Schema.isPattern(/^[\p{L}\p{N}][\p{L}\p{N}\p{M}\u200c\u200d]*$/u),
+);
+
+const ProjectLucideIcon = Schema.Struct({
+  kind: Schema.Literal("lucide"),
+  name: ProjectLucideIconName,
+  color: ProjectIconColor,
+});
+const ProjectEmojiIcon = Schema.Struct({
+  kind: Schema.Literal("emoji"),
+  emoji: ProjectEmoji,
+});
+const ProjectMonogramIcon = Schema.Struct({
+  kind: Schema.Literal("monogram"),
+  text: ProjectMonogramText,
+  color: ProjectIconColor,
+});
+export const ProjectFaviconPath = NonBlankString.check(
+  Schema.isMaxLength(1024),
+  Schema.isPattern(/\.(?:avif|gif|icns|ico|jpe?g|png|svg|webp)$/i),
+);
+export type ProjectFaviconPath = typeof ProjectFaviconPath.Type;
+
+export const ProjectIconOverride = Schema.Union([
+  ProjectLucideIcon,
+  ProjectEmojiIcon,
+  ProjectMonogramIcon,
+]);
+export type ProjectIconOverride = typeof ProjectIconOverride.Type;
+
+const ProjectLucideIconWithLegacyMonogram = Schema.Struct({
+  ...ProjectLucideIcon.fields,
+  monogramText: Schema.optional(ProjectMonogramText),
+  monogram: Schema.optional(ProjectMonogramText),
+});
+const projectIconMembers = [
+  ProjectLucideIconWithLegacyMonogram,
+  ProjectEmojiIcon,
+  ProjectMonogramIcon,
+] as const;
+type ProjectIconMember = (typeof projectIconMembers)[number]["Type"];
+
+const fromLegacyMonogram = (icon: ProjectIconMember): ProjectIconOverride => {
+  if (icon.kind !== "lucide") return icon;
+  const text = icon.monogramText ?? icon.monogram;
+  return text === undefined
+    ? { kind: "lucide", name: icon.name, color: icon.color }
+    : { kind: "monogram", text, color: icon.color };
+};
+
+export const StoredProjectIcon = Schema.Union(projectIconMembers).pipe(
+  Schema.decodeTo(
+    Schema.toType(ProjectIconOverride),
+    SchemaTransformation.transform<ProjectIconOverride, ProjectIconMember>({
+      decode: fromLegacyMonogram,
+      encode: (icon) => icon,
+    }),
+  ),
+);
+
+export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "kind").pipe(
+  Schema.decodeTo(
+    Schema.NullOr(Schema.toType(ProjectIconOverride)),
+    SchemaTransformation.transform<
+      ProjectIconOverride | null,
+      ProjectIconMember | UnknownUnionMember<"kind">
+    >({
+      decode: (icon) => (isUnknownUnionMember(icon) ? null : fromLegacyMonogram(icon)),
+      encode: (icon) => icon as ProjectIconMember,
+    }),
+  ),
+);
+
+export const Project = Schema.Struct({
+  id: ProjectId,
+  title: TrimmedNonEmptyString,
+  workspaceRoot: TrimmedNonEmptyString,
+  repositoryIdentity: Schema.optional(Schema.NullOr(RepositoryIdentity)),
+  faviconPath: Schema.optional(Schema.NullOr(NonBlankString)),
+  projectIcon: Schema.optional(Schema.NullOr(ReceivedProjectIcon)),
+  defaultModelSelection: Schema.NullOr(ModelSelection),
+  /** Primary coordinator thread owning this project workspace; null until initialized. */
+  coordinatorThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  /** Model used for the project coordinator thread; falls back to defaultModelSelection when null. */
+  coordinatorModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  /** Default model used for worker threads dispatched by the coordinator (can differ from coordinator, e.g. GPT vs Antigravity). */
+  workerDefaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  /** Deprecated. Retained for older project snapshots. */
+  workerRoleModelSelections: Schema.optional(Schema.NullOr(ProjectWorkerRoleModelSelections)),
+  /** Project worktree isolation, .worktreeinclude patterns, and worker concurrency budget. */
+  worktreePolicy: Schema.optional(Schema.NullOr(ProjectWorktreePolicy)),
+  /** Whether this project inherits global personal instructions/memory (defaults to true). */
+  useGlobalContext: Schema.optional(Schema.Boolean),
+  /** Other devices with a copy of this project. Set on the home device only. */
+  devices: Schema.optional(ProjectDevices),
+  /** Set on a copy: the project on its home device. */
+  deviceHome: Schema.optional(Schema.NullOr(ProjectDeviceHome)),
+  defaultThreadEnvMode: Schema.optional(Schema.NullOr(ThreadEnvMode)),
+  // Opt-in because background sync performs network I/O and may move the checkout.
+  autoPull: Schema.optional(Schema.Boolean),
+  scripts: Schema.Array(ProjectScript),
+  // Absent from older servers; that means a single-folder project.
+  trackedFolders: Schema.optional(ProjectTrackedFolders),
+  pinnedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  archivedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+  deletedAt: Schema.NullOr(IsoDateTime),
+});
+export type Project = typeof Project.Type;
+
+export const ProjectSnapshot = Schema.Struct({
+  projects: Schema.Array(Project),
+  updatedAt: IsoDateTime,
+});
+export type ProjectSnapshot = typeof ProjectSnapshot.Type;
+
+export const ProjectCreatePayload = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  workspaceRoot: TrimmedNonEmptyString,
+  createWorkspaceRootIfMissing: Schema.optional(Schema.Boolean),
+  defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  coordinatorModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  workerDefaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  worktreePolicy: Schema.optional(Schema.NullOr(ProjectWorktreePolicy)),
+  useGlobalContext: Schema.optional(Schema.Boolean),
+  scripts: Schema.optional(Schema.Array(ProjectScript)),
+  trackedFolders: Schema.optional(ProjectAddedFolders),
+});
+export type ProjectCreatePayload = typeof ProjectCreatePayload.Type;
+
+export const ProjectUpdatePayload = Schema.Struct({
+  title: Schema.optional(TrimmedNonEmptyString),
+  workspaceRoot: Schema.optional(TrimmedNonEmptyString),
+  defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  coordinatorModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  workerDefaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
+  worktreePolicy: Schema.optional(Schema.NullOr(ProjectWorktreePolicy)),
+  useGlobalContext: Schema.optional(Schema.Boolean),
+  autoPull: Schema.optional(Schema.Boolean),
+  projectIcon: Schema.optional(Schema.NullOr(ProjectIconOverride)),
+  faviconPath: Schema.optional(Schema.NullOr(NonBlankString)),
+  defaultThreadEnvMode: Schema.optional(Schema.NullOr(ThreadEnvMode)),
+  scripts: Schema.optional(Schema.Array(ProjectScript)),
+  trackedFolders: Schema.optional(
+    ProjectAddedFolders.annotate({
+      description: "Extra folders by absolute path. Replaces the whole list.",
+    }),
+  ),
+  pinned: Schema.optional(Schema.Boolean),
+  archived: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Threads and files are kept.",
+    }),
+  ),
+});
+export type ProjectUpdatePayload = typeof ProjectUpdatePayload.Type;
+
+export const ProjectMutation = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("project.create"),
+    commandId: CommandId,
+    projectId: ProjectId,
+    ...ProjectCreatePayload.fields,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("project.update"),
+    commandId: CommandId,
+    projectId: ProjectId,
+    ...ProjectUpdatePayload.fields,
+    // Applied to the list as the server has it, so two clients' edits do not undo each other.
+    trackFolders: Schema.optional(ProjectAddedFolders),
+    untrackFolders: Schema.optional(Schema.Array(NonBlankString)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("project.delete"),
+    commandId: CommandId,
+    projectId: ProjectId,
+    force: Schema.optional(Schema.Boolean),
+    // The threads a confirm counted: a forced delete refuses when the project gained one since.
+    expectedThreadIds: Schema.optional(Schema.Array(ThreadId)),
+    // The shell sequence those threads were read at: a thread changed after it was not confirmed.
+    snapshotSequence: Schema.optional(NonNegativeInt),
+  }),
+]);
+export type ProjectMutation = typeof ProjectMutation.Type;
+
+export class ProjectMutationError extends Schema.TaggedError<ProjectMutationError>()(
+  "ProjectMutationError",
+  {
+    commandId: CommandId,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export const ProjectEntryKind = Schema.Literals(["file", "directory"]);
+export type ProjectEntryKind = typeof ProjectEntryKind.Type;
+
+export const ProjectSearchEntriesInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  query: TrimmedString.check(Schema.isMaxLength(256)),
+  limit: PositiveInt.check(Schema.isLessThanOrEqualTo(PROJECT_SEARCH_ENTRIES_MAX_LIMIT)),
+  kind: Schema.optional(ProjectEntryKind),
+  imageOnly: Schema.optional(Schema.Boolean),
+});
+export type ProjectSearchEntriesInput = typeof ProjectSearchEntriesInput.Type;
+
+// Paths keep the spaces a file name has, as in the file read and write results.
+export const ProjectEntry = Schema.Struct({
+  path: Schema.NonEmptyString,
+  kind: ProjectEntryKind,
+  ignored: Schema.optional(Schema.Boolean),
+});
+export type ProjectEntry = typeof ProjectEntry.Type;
+
+export const ProjectSearchEntriesResult = Schema.Struct({
+  entries: Schema.Array(ProjectEntry),
+  truncated: Schema.Boolean,
+});
+export type ProjectSearchEntriesResult = typeof ProjectSearchEntriesResult.Type;
+
+export const ProjectSearchContentsInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  // Preserve whitespace because it is significant in content queries.
+  query: Schema.String.check(
+    Schema.isNonEmpty(),
+    Schema.isMaxLength(PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH),
+  ),
+  limit: PositiveInt.check(Schema.isLessThanOrEqualTo(PROJECT_SEARCH_CONTENTS_MAX_LIMIT)),
+  caseSensitive: Schema.Boolean,
+  wholeWord: Schema.Boolean,
+  useRegex: Schema.Boolean,
+});
+export type ProjectSearchContentsInput = typeof ProjectSearchContentsInput.Type;
+
+export const ProjectContentMatchRange = Schema.Struct({
+  start: NonNegativeInt,
+  end: NonNegativeInt,
+});
+export type ProjectContentMatchRange = typeof ProjectContentMatchRange.Type;
+
+export const ProjectContentMatch = Schema.Struct({
+  path: Schema.NonEmptyString,
+  lineNumber: PositiveInt,
+  lineContent: Schema.String,
+  matchRanges: Schema.Array(ProjectContentMatchRange),
+});
+export type ProjectContentMatch = typeof ProjectContentMatch.Type;
+
+export const ProjectSearchContentsResult = Schema.Struct({
+  matches: Schema.Array(ProjectContentMatch),
+  truncated: Schema.Boolean,
+  regexFallbackError: Schema.optional(Schema.String),
+});
+export type ProjectSearchContentsResult = typeof ProjectSearchContentsResult.Type;
+
+export const ProjectListEntriesInput = Schema.Struct({
+  cwd: NonBlankString,
+  directoryPath: Schema.optional(Schema.String),
+});
+export type ProjectListEntriesInput = typeof ProjectListEntriesInput.Type;
+
+export const ProjectListEntriesResult = Schema.Struct({
+  entries: Schema.Array(ProjectEntry),
+  truncated: Schema.Boolean,
+});
+export type ProjectListEntriesResult = typeof ProjectListEntriesResult.Type;
+
+// Untracked files git ignores. Wholly ignored folders such as `node_modules`
+// are left out, so the list stays small enough to pick from.
+export const ProjectListIgnoredFilesInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  /** Case-insensitive path substring, applied before the listing cap. */
+  query: Schema.optionalKey(TrimmedString.check(Schema.isMaxLength(256))),
+});
+export type ProjectListIgnoredFilesInput = typeof ProjectListIgnoredFilesInput.Type;
+
+export const ProjectIgnoredFile = Schema.Struct({
+  path: Schema.NonEmptyString,
+  byteLength: NonNegativeInt,
+});
+export type ProjectIgnoredFile = typeof ProjectIgnoredFile.Type;
+
+export const ProjectListIgnoredFilesResult = Schema.Struct({
+  files: Schema.Array(ProjectIgnoredFile),
+  truncated: Schema.Boolean,
+});
+export type ProjectListIgnoredFilesResult = typeof ProjectListIgnoredFilesResult.Type;
+
+export const ProjectEntriesFailure = Schema.Literals([
+  "workspace_root_not_found",
+  "workspace_root_create_failed",
+  "workspace_root_stat_failed",
+  "workspace_root_not_directory",
+  "search_index_create_failed",
+  "search_index_scan_timed_out",
+  "search_index_search_failed",
+  "directory_list_failed",
+]);
+export type ProjectEntriesFailure = typeof ProjectEntriesFailure.Type;
+
+type ProjectEntriesFailureContext = {
+  readonly failure: ProjectEntriesFailure;
+  readonly normalizedCwd?: string;
+  readonly timeout?: string;
+  readonly detail?: string;
+  readonly cause?: unknown;
+};
+
+function decodedProjectErrorMessage(props: object): string | undefined {
+  if (!("message" in props)) return undefined;
+  return typeof props.message === "string" ? props.message : undefined;
+}
+
+export class ProjectSearchEntriesError extends Schema.TaggedError<ProjectSearchEntriesError>()(
+  "ProjectSearchEntriesError",
+  {
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    queryLength: Schema.optional(NonNegativeInt),
+    limit: Schema.optional(PositiveInt),
+    failure: Schema.optional(ProjectEntriesFailure),
+    normalizedCwd: Schema.optional(TrimmedNonEmptyString),
+    timeout: Schema.optional(TrimmedNonEmptyString),
+    detail: Schema.optional(TrimmedNonEmptyString),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  // oxlint-disable-next-line effecttsgo/overridden-schema-constructor -- derives `message` from the other fields so callers do not pass it
+  constructor(
+    props: ProjectEntriesFailureContext & {
+      readonly cwd: string;
+      readonly queryLength: number;
+      readonly limit: number;
+    },
+  ) {
+    super({
+      ...props,
+      message:
+        decodedProjectErrorMessage(props) ??
+        `Failed to search workspace entries in '${props.cwd}'.`,
+    } as any);
+  }
+}
+
+export class ProjectSearchContentsError extends Schema.TaggedError<ProjectSearchContentsError>()(
+  "ProjectSearchContentsError",
+  {
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    queryLength: Schema.optional(NonNegativeInt),
+    limit: Schema.optional(PositiveInt),
+    failure: Schema.optional(ProjectEntriesFailure),
+    normalizedCwd: Schema.optional(TrimmedNonEmptyString),
+    timeout: Schema.optional(TrimmedNonEmptyString),
+    detail: Schema.optional(TrimmedNonEmptyString),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  // oxlint-disable-next-line effecttsgo/overridden-schema-constructor -- derives `message` from the other fields so callers do not pass it
+  constructor(
+    props: ProjectEntriesFailureContext & {
+      readonly cwd: string;
+      readonly queryLength: number;
+      readonly limit: number;
+    },
+  ) {
+    super({
+      ...props,
+      message:
+        decodedProjectErrorMessage(props) ??
+        `Failed to search workspace contents in '${props.cwd}'.`,
+    } as any);
+  }
+}
+
+export class ProjectListEntriesError extends Schema.TaggedError<ProjectListEntriesError>()(
+  "ProjectListEntriesError",
+  {
+    cwd: Schema.optional(NonBlankString),
+    failure: Schema.optional(ProjectEntriesFailure),
+    normalizedCwd: Schema.optional(NonBlankString),
+    timeout: Schema.optional(TrimmedNonEmptyString),
+    detail: Schema.optional(TrimmedNonEmptyString),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  // oxlint-disable-next-line effecttsgo/overridden-schema-constructor -- derives `message` from the other fields so callers do not pass it
+  constructor(props: ProjectEntriesFailureContext & { readonly cwd: string }) {
+    super({
+      ...props,
+      message:
+        decodedProjectErrorMessage(props) ?? `Failed to list workspace entries in '${props.cwd}'.`,
+    } as any);
+  }
+}
+
+export const ProjectReadFileInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  // Workspace-relative or absolute host path; only workspace-relative paths are writable.
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
+  // Optional files can be absent without failing the read.
+  allowMissing: Schema.optional(Schema.Boolean),
+});
+export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
+
+export const ProjectReadFileResult = Schema.Struct({
+  relativePath: Schema.NonEmptyString,
+  contents: Schema.String,
+  byteLength: NonNegativeInt,
+  truncated: Schema.Boolean,
+  // Omitted by older servers; false only for an absent optional file.
+  exists: Schema.optional(Schema.Boolean),
+  // True when a link takes a workspace path outside the root, where writes are refused.
+  readOnly: Schema.optional(Schema.Boolean),
+});
+export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
+
+export const ProjectFileFailure = Schema.Literals([
+  "workspace_path_outside_root",
+  "resolved_path_outside_root",
+  "path_not_file",
+  "binary_file",
+  // Only for a write that names `ifRevisions`.
+  "changed_on_disk",
+  "operation_failed",
+]);
+export type ProjectFileFailure = typeof ProjectFileFailure.Type;
+
+export const ProjectFileOperation = Schema.Literals([
+  "realpath-workspace-root",
+  "realpath-target",
+  "open",
+  "stat",
+  "read",
+  "close",
+  "make-directory",
+  "write-file",
+]);
+export type ProjectFileOperation = typeof ProjectFileOperation.Type;
+
+type ProjectFileFailureContext = {
+  readonly cwd: string;
+  readonly relativePath: string;
+  readonly failure: ProjectFileFailure;
+  readonly resolvedPath?: string;
+  readonly resolvedWorkspaceRoot?: string;
+  readonly operation?: ProjectFileOperation;
+  readonly operationPath?: string;
+  readonly cause?: unknown;
+};
+
+export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileError>()(
+  "ProjectReadFileError",
+  {
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    relativePath: Schema.optional(Schema.NonEmptyString),
+    failure: Schema.optional(ProjectFileFailure),
+    resolvedPath: Schema.optional(Schema.NonEmptyString),
+    resolvedWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
+    operation: Schema.optional(ProjectFileOperation),
+    operationPath: Schema.optional(Schema.NonEmptyString),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  // oxlint-disable-next-line effecttsgo/overridden-schema-constructor -- derives `message` from the other fields so callers do not pass it
+  constructor(props: ProjectFileFailureContext) {
+    super({
+      ...props,
+      message:
+        decodedProjectErrorMessage(props) ??
+        `Failed to read workspace file '${props.relativePath}' in '${props.cwd}'.`,
+    } as any);
+  }
+}
+
+export const ProjectWriteFileInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
+  contents: Schema.String,
+  // `fileContentRevision` of each text this write may replace. A file with any other text than these
+  // and `contents`, or a deleted one, stays as it is and the write fails with `changed_on_disk`.
+  // Omitted, it replaces what is there.
+  ifRevisions: Schema.optional(Schema.Array(Schema.String)),
+});
+export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
+
+export const ProjectWriteFileResult = Schema.Struct({
+  relativePath: Schema.NonEmptyString,
+});
+export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
+
+export const ProjectEnsureScratchResult = Schema.Struct({
+  projectId: ProjectId,
+});
+export type ProjectEnsureScratchResult = typeof ProjectEnsureScratchResult.Type;
+
+export const ProjectCreateNewInput = Schema.Struct({
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+});
+export type ProjectCreateNewInput = typeof ProjectCreateNewInput.Type;
+
+export const ProjectCreateNewResult = Schema.Struct({
+  projectId: ProjectId,
+  workspaceRoot: TrimmedNonEmptyString,
+  /** The project and its files exist either way. */
+  commitError: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ProjectCreateNewResult = typeof ProjectCreateNewResult.Type;
+
+export const ProjectCreateFromThreadInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type ProjectCreateFromThreadInput = typeof ProjectCreateFromThreadInput.Type;
+
+export const ProjectCreateFromThreadResult = Schema.Struct({
+  projectId: ProjectId,
+});
+export type ProjectCreateFromThreadResult = typeof ProjectCreateFromThreadResult.Type;
+
+export const ProjectEnsureCoordinatorInput = Schema.Struct({
+  projectId: ProjectId,
+  modelSelection: Schema.optional(ModelSelection),
+});
+export type ProjectEnsureCoordinatorInput = typeof ProjectEnsureCoordinatorInput.Type;
+
+export const ProjectEnsureCoordinatorResult = Schema.Struct({
+  projectId: ProjectId,
+  coordinatorThreadId: ThreadId,
+  created: Schema.Boolean,
+});
+export type ProjectEnsureCoordinatorResult = typeof ProjectEnsureCoordinatorResult.Type;
+
+export const ProjectResetCoordinatorInput = Schema.Struct({
+  projectId: ProjectId,
+  modelSelection: Schema.optional(ModelSelection),
+});
+export type ProjectResetCoordinatorInput = typeof ProjectResetCoordinatorInput.Type;
+
+export const ProjectResetCoordinatorResult = Schema.Struct({
+  projectId: ProjectId,
+  previousCoordinatorThreadId: Schema.NullOr(ThreadId),
+  coordinatorThreadId: ThreadId,
+});
+export type ProjectResetCoordinatorResult = typeof ProjectResetCoordinatorResult.Type;
+
+export const ProjectAdoptThreadInput = Schema.Struct({
+  projectId: ProjectId,
+  threadId: ThreadId,
+});
+export type ProjectAdoptThreadInput = typeof ProjectAdoptThreadInput.Type;
+
+export const ProjectAdoptThreadResult = Schema.Struct({
+  projectId: ProjectId,
+  coordinatorThreadId: ThreadId,
+  threadId: ThreadId,
+});
+export type ProjectAdoptThreadResult = typeof ProjectAdoptThreadResult.Type;
+
+export const ProjectReleaseThreadInput = Schema.Struct({
+  projectId: ProjectId,
+  threadId: ThreadId,
+});
+export type ProjectReleaseThreadInput = typeof ProjectReleaseThreadInput.Type;
+
+export const ProjectReleaseThreadResult = Schema.Struct({
+  projectId: ProjectId,
+  threadId: ThreadId,
+});
+export type ProjectReleaseThreadResult = typeof ProjectReleaseThreadResult.Type;
+
+export class ProjectCoordinatorError extends Schema.TaggedError<ProjectCoordinatorError>()(
+  "ProjectCoordinatorError",
+  {
+    projectId: ProjectId,
+    threadId: Schema.optional(ThreadId),
+    code: Schema.Literals([
+      "project_not_found",
+      "thread_not_found",
+      "invalid_thread_state",
+      "no_provider_available",
+      "operation_failed",
+    ]),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+export class ProjectWriteFileError extends Schema.TaggedError<ProjectWriteFileError>()(
+  "ProjectWriteFileError",
+  {
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    relativePath: Schema.optional(Schema.NonEmptyString),
+    failure: Schema.optional(ProjectFileFailure),
+    resolvedPath: Schema.optional(Schema.NonEmptyString),
+    resolvedWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
+    operation: Schema.optional(ProjectFileOperation),
+    operationPath: Schema.optional(Schema.NonEmptyString),
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  // oxlint-disable-next-line effecttsgo/overridden-schema-constructor -- derives `message` from the other fields so callers do not pass it
+  constructor(props: ProjectFileFailureContext) {
+    super({
+      ...props,
+      message:
+        decodedProjectErrorMessage(props) ??
+        `Failed to write workspace file '${props.relativePath}' in '${props.cwd}'.`,
+    } as any);
+  }
+}
