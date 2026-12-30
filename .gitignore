@@ -9,8 +9,6 @@ apps/*/dist-exe
 infra/*/dist
 .astro
 packages/*/dist
-.env
-.env.local
 build/
 .logs/
 release/
@@ -46,6 +44,10 @@ node_modules/
 *.log
 .env*
 !.env.example
+*.local
+/.playwright-mcp/
+/.repos/
+/.claude/settings.local.json
 
 # pnpm content-addressable store; never belongs in the repo.
 .pnpm-store/
@@ -65,8 +67,3 @@ node_modules/
 
 # Test fixtures
 !/scripts/fixtures/desktop-launch/statev2.sqlite
-!/.repos/effect/packages/platform/deno/test/fixtures/tls/ca.pem
-!/.repos/effect/packages/platform/deno/test/fixtures/tls/cert.pem
-!/.repos/effect/packages/platform/deno/test/fixtures/tls/key.pem
-!/.repos/effect/packages/platform/node/test/fixtures/tls/cert.pem
-!/.repos/effect/packages/platform/node/test/fixtures/tls/key.pem
