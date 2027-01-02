@@ -3204,6 +3204,82 @@ describe("AntigravityAdapter executed model", () => {
   );
 });
 
+describe("AntigravityAdapter model selection", () => {
+  it.effect("uses the new family's live effort choices before prompting", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("antigravity-test");
+      const carbon = "gemini-4-carbon";
+      const neon = "gemini-4-neon";
+      let model = neon;
+      let level = "high";
+      const configOptions = (): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          type: "select",
+          currentValue: model,
+          options: [neon, carbon].map((value) => ({ value, name: value })),
+        },
+        {
+          id: "thought_level",
+          category: "thought_level",
+          name: "Thinking Level",
+          type: "select",
+          currentValue: level,
+          options: (model === carbon
+            ? ["low", "medium", "high"]
+            : ["low", "medium", "high", "xhigh"]
+          ).map((value) => ({ value, name: value })),
+        },
+      ];
+      const prompts: string[] = [];
+      const agy = yield* openAgyHarness({
+        instanceId,
+        modelSelection: { instanceId, model: carbon },
+        runtime: {
+          configOptions: configOptions(),
+          onSetConfigOption: (id, value) => {
+            if (id === "model") {
+              model = String(value);
+              level = "high";
+            } else if (id === "thought_level") {
+              assert.isFalse(model === carbon && value === "xhigh");
+              level = String(value);
+            }
+            return Effect.succeed({ configOptions: configOptions() });
+          },
+          onPrompt: () => {
+            prompts.push(`${model}:${level}`);
+            return Effect.succeed(END_TURN);
+          },
+        },
+      });
+      for (const [slug, effort] of [
+        [carbon, undefined],
+        [carbon, "low"],
+        [neon, "xhigh"],
+        [carbon, "xhigh"],
+      ] as const) {
+        const result = yield* agy.thread.turn("hello", {
+          modelSelection: {
+            instanceId,
+            model: slug,
+            ...(effort ? { options: [{ id: "thought_level", value: effort }] } : {}),
+          },
+        });
+        assert.equal(result.terminal.status, "completed");
+      }
+      assert.deepEqual(prompts, [
+        `${carbon}:high`,
+        `${carbon}:low`,
+        `${neon}:xhigh`,
+        `${carbon}:high`,
+      ]);
+    }).pipe(Effect.provide(layerSession)),
+  );
+});
+
 describe("AntigravityAdapter runtime mode ceiling", () => {
   const modesSetFor = Effect.fn("modesSetFor")(function* (
     pickedMode: string,

@@ -52,7 +52,7 @@ import {
   withUsageAccess,
 } from "@t6tools/provider-core/server/usageLimits";
 
-import { antigravityThinkingConfig } from "./acp/AntigravityConfig.ts";
+import { antigravityModelOptions, antigravityThinkingConfig } from "./acp/AntigravityConfig.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -114,6 +114,41 @@ function mergeLiveThinkingConfig(
   return withoutDefault;
 }
 
+// agy lists family IDs in the model selector but advertises every effort-qualified ID
+// in the same handshake. Their order does not identify the family's default.
+function sessionThinkingLevels(setup: SessionSetupResult): AntigravityThinkingLevels {
+  const variants = new Set(setup.models?.availableModels.map(({ modelId }) => modelId));
+  const families = new Set(
+    antigravityModelOptions(setup.configOptions ?? []).map(({ value }) => value),
+  );
+  const levels = new Map<string, ThinkingConfig>();
+  const thinking = antigravityThinkingConfig(setup.configOptions);
+  const choices = thinking?.options.flatMap((entry) =>
+    "value" in entry ? [entry] : entry.options,
+  );
+  for (const family of families) {
+    const options = ["none", "low", "medium", "high", "xhigh", "max"]
+      .filter((level) => variants.has(`${family}-${level}`) && !families.has(`${family}-${level}`))
+      .map(
+        (value) =>
+          choices?.find((choice) => choice.value === value) ?? {
+            value,
+            name: value.charAt(0).toUpperCase() + value.slice(1),
+          },
+      );
+    if (options.length > 1) {
+      levels.set(family, {
+        id: thinking?.id ?? "thought_level",
+        name: thinking?.name ?? "Thinking Level",
+        category: "thought_level",
+        type: "select",
+        options,
+      });
+    }
+  }
+  return levels;
+}
+
 function sessionModelSlug(setup: SessionSetupResult): string | undefined {
   const config = setup.configOptions?.find(
     (option) => option.id === "model" || option.category === "model",
@@ -125,6 +160,7 @@ export function buildAntigravityModelsFromSession(
   setup: SessionSetupResult,
   thinkingLevels: AntigravityThinkingLevels = new Map(),
   options?: {
+    readonly inferredLevels?: AntigravityThinkingLevels;
     readonly defaultModel?: string | undefined;
     readonly authoritative?: boolean;
     readonly supportsAudioInput?: boolean;
@@ -154,6 +190,7 @@ export function buildAntigravityModelsFromSession(
         ? currentValue
         : undefined;
   const currentThinking = antigravityThinkingConfig(setup.configOptions);
+  const inferred = options?.inferredLevels ?? sessionThinkingLevels(setup);
   const seen = new Set<string>();
   // The agent can list two IDs under one name; label the later ones so the picker tells them apart.
   const names = new Set<string>();
@@ -178,7 +215,9 @@ export function buildAntigravityModelsFromSession(
           : {}),
         // Levels differ per model. The registry keeps cached levels for a model reported without
         // any, and a cached default for one learned from a live session.
-        capabilities: thinkingCapabilities(observed),
+        capabilities: thinkingCapabilities(
+          observed === undefined ? inferred.get(entry.value) : observed,
+        ),
       },
     ];
   });
@@ -339,6 +378,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   // Commands of folders whose draft entry a skill scan dropped, so later scans still report them.
   const workspaceCommands = new Map<string, ServerProvider["slashCommands"]>();
   const thinkingLevels = new Map<string, ThinkingConfig | null>();
+  let inferredLevels: AntigravityThinkingLevels = new Map();
   let defaultModelSlug: string | undefined;
   const observeThinkingLevels = (
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
@@ -618,6 +658,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const modelSlug = sessionModelSlug(started.sessionSetupResult);
       if (modelSlug) defaultModelSlug = modelSlug;
     }
+    inferredLevels = sessionThinkingLevels(started.sessionSetupResult);
     observeThinkingLevels(started.sessionSetupResult.configOptions, authoritative);
     const before = yield* SubscriptionRef.get(metadata);
     const supportsTextGeneration = yield* options.supportsTextGeneration;
@@ -657,6 +698,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           },
           checkedAt: updatedAt,
           models: buildAntigravityModelsFromSession(started.sessionSetupResult, thinkingLevels, {
+            inferredLevels,
             defaultModel: defaultModelSlug,
             authoritative,
             supportsAudioInput,
@@ -725,6 +767,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     yield* SubscriptionRef.updateSome(metadata, (state) => {
       if (state.draft.auth.status !== "authenticated") return Option.none();
       const models = buildAntigravityModelsFromSession({ configOptions }, thinkingLevels, {
+        inferredLevels,
         defaultModel: defaultModelSlug,
         authoritative,
         supportsAudioInput: state.supportsAudioInput,
@@ -810,6 +853,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     discoveredSkills.clear();
     workspaceCommands.clear();
     thinkingLevels.clear();
+    inferredLevels = new Map();
     defaultModelSlug = undefined;
   });
 

@@ -519,6 +519,8 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
           options: [
             { value: "neon", name: "Neon" },
             { value: "carbon", name: "Carbon" },
+            { value: "helium", name: "Helium" },
+            { value: "plain", name: "Plain" },
           ],
         } satisfies EffectAcpSchema.SessionConfigOption;
         yield* harness.provider.onSessionStarted(
@@ -526,11 +528,34 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
             ...started,
             sessionSetupResult: {
               sessionId: "session-fresh",
+              models: {
+                currentModelId: "neon-high",
+                availableModels: [
+                  "carbon-medium",
+                  "carbon-high",
+                  "carbon-low",
+                  "helium-high",
+                  "helium-xhigh",
+                  "helium-medium",
+                  "helium-low",
+                  "plain",
+                ].map((modelId) => ({ modelId, name: modelId })),
+              },
               configOptions: [catalogModels, thinking("high")],
             },
           },
           "/workspace",
         );
+
+        const initial = (yield* harness.provider.snapshot.getSnapshot).models;
+        const choices = (slug: string) => {
+          const descriptor = initial.find((model) => model.slug === slug)?.capabilities
+            ?.optionDescriptors?.[0];
+          return descriptor?.type === "select" ? descriptor.options.map(({ id }) => id) : [];
+        };
+        expect(choices("carbon")).toEqual(["low", "medium", "high"]);
+        expect(choices("helium")).toEqual(["low", "medium", "high", "xhigh"]);
+        expect(choices("plain")).toEqual([]);
 
         // A live chat session setting thought_level=xhigh must not pollute the catalog default.
         yield* harness.provider.onConfigOptionsUpdated([catalogModels, thinking("xhigh")]);
